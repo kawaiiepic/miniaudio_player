@@ -8,12 +8,14 @@ use std::thread;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+use crate::bridge::ffi::MAP_SUCCESS;
 use crate::core::engine::{
     EngineCoordinator, EngineItemCore, ENGINE_PHASE_AUTO_CROSSFADING, ENGINE_PHASE_COMPLETED,
-    ENGINE_PHASE_IDLE, ENGINE_PHASE_MANUAL_CROSSFADING, ENGINE_PHASE_PAUSED, ENGINE_PHASE_PLAYING,
+    ENGINE_PHASE_ERROR, ENGINE_PHASE_IDLE, ENGINE_PHASE_MANUAL_CROSSFADING, ENGINE_PHASE_PAUSED,
+    ENGINE_PHASE_PLAYING,
 };
 use crate::core::player::{
-    PlayerCoordinator, STATE_BUFFERING, STATE_COMPLETED, STATE_PAUSED, STATE_PLAYING,
+    PlayerCoordinator, STATE_BUFFERING, STATE_COMPLETED, STATE_ERROR, STATE_PAUSED, STATE_PLAYING,
 };
 use crate::decoder::FormatSniffer;
 use crate::dsp::equalizer::EqualizerParams;
@@ -521,11 +523,29 @@ impl RustEngine {
         Ok(())
     }
 
+    fn emit_playback_error(&self, coord: &EngineCoordinator, code: i32, message: &str) {
+        coord.phase.store(ENGINE_PHASE_ERROR, Ordering::Release);
+        emit_event(&self.event_sink, RustEngineEvent::IsPlaying(false));
+        emit_event(&self.event_sink, RustEngineEvent::IsCompleted(false));
+        emit_event(&self.event_sink, RustEngineEvent::State(STATE_ERROR));
+        emit_event(&self.event_sink, RustEngineEvent::Phase(ENGINE_PHASE_ERROR));
+        emit_event(
+            &self.event_sink,
+            RustEngineEvent::Error {
+                message: message.into(),
+                code,
+            },
+        );
+    }
+
     #[flutter_rust_bridge::frb(sync)]
     pub fn play(&self) {
         let mut coord = self.coordinator.lock().unwrap();
-        coord.start_device();
         let cur_phase = coord.phase.load(Ordering::Relaxed);
+        if cur_phase == ENGINE_PHASE_ERROR {
+            return;
+        }
+        coord.start_device();
         if cur_phase == ENGINE_PHASE_COMPLETED {
             let prev_idx = coord.current_index.swap(0, Ordering::AcqRel);
             if prev_idx != 0 {
@@ -554,7 +574,11 @@ impl RustEngine {
             emit_event(&self.event_sink, RustEngineEvent::Phase(resumed_phase));
             return;
         }
-        coord.active_deck_mut().play();
+        let result = coord.active_deck_mut().play();
+        if result != MAP_SUCCESS {
+            self.emit_playback_error(&coord, result, "Could not start the active audio stream");
+            return;
+        }
         coord.phase.store(ENGINE_PHASE_PLAYING, Ordering::Release);
         emit_event(&self.event_sink, RustEngineEvent::IsPlaying(true));
         emit_event(&self.event_sink, RustEngineEvent::IsCompleted(false));
@@ -663,7 +687,13 @@ impl RustEngine {
             if idx < core_items.len() {
                 coord.current_index.store(idx as i64, Ordering::Release);
                 let item = &core_items[idx];
-                open_item_on_deck(coord.active_deck_mut(), item);
+                let result = open_item_on_deck(coord.active_deck_mut(), item);
+                if result != MAP_SUCCESS {
+                    emit_event(&self.event_sink, RustEngineEvent::QueueChanged(q_items));
+                    emit_event(&self.event_sink, RustEngineEvent::CurrentIndex(idx as i32));
+                    self.emit_playback_error(&coord, result, "Could not open the active audio stream");
+                    return;
+                }
                 coord.phase.store(ENGINE_PHASE_PAUSED, Ordering::Release);
                 let dur = coord.active_deck_ref().duration_ms.load(Ordering::Relaxed);
                 if dur > 0 {
